@@ -502,8 +502,8 @@ def build_history_section(stats):
         return f"<span class=\"{'profit' if v >= 0 else 'loss'}\">{'+' if v >= 0 else ''}¥{v:,.0f}</span>"
 
     # ---- 展期链区块（每期一行明细 + 链合计；未了结的链标进行中不计胜率） ----
-    chain_html = ""
-    for c in stats.get('chain_items', []):
+    # 2026-12-03: 已了结的链收进折叠块(随时间递增), 进行中的链保持展开(需要盯)
+    def _chain_block(c):
         ids_str = '→'.join(f"#{i}" for i in c['ids'])
         state = ('已了结, 计入胜率' if c['settled'] else '⏳进行中, 不计胜率')
         state_cls = 'neutral' if c['settled'] else 'highlight'
@@ -519,7 +519,7 @@ def build_history_section(stats):
                     <td>{sign_cls(p['pnl'])}</td>
                 </tr>"""
         float_str = sign_cls(c['floating']) if c['floating'] is not None else '—'
-        chain_html += f"""
+        return f"""
             <div style="margin:12px 0;padding:10px;background:rgba(255,255,255,0.03);border-radius:8px">
                 <div style="font-size:13px;margin-bottom:6px">🔄 展期链 {ids_str}（展期{c['rolls']}次）
                     <span class="{state_cls}" style="margin-left:8px">{state}</span></div>
@@ -534,6 +534,18 @@ def build_history_section(stats):
                     </tbody>
                 </table>
             </div>"""
+
+    all_chains = stats.get('chain_items', [])
+    active_chains = [c for c in all_chains if not c['settled']]
+    settled_chains = [c for c in all_chains if c['settled']]
+    chain_html = "".join(_chain_block(c) for c in active_chains)
+    if settled_chains:
+        settled_chain_inner = "".join(_chain_block(c) for c in settled_chains)
+        chain_html += f"""
+            <details class="settled-block" style="margin:8px 0">
+                <summary>已了结展期链 {len(settled_chains)} 条 — 点击展开</summary>
+                {settled_chain_inner}
+            </details>"""
 
     recent_rows = ""
     ACTION_LABEL = {'close_short_leg': '平卖腿', 'close_position': '整组平仓', 'close_short_put': '平卖Put', 'close': '平仓', 'expired_worthless': '到期归零', 'exercised': '被行权'}
@@ -688,7 +700,8 @@ def calculate_portfolio_summary(positions_data):
         else:
             desc = f"#{pos['id']} {uname} {pos['long_strike']}/{pos['short_strike']}价差 ({pos['expiry']})"
         st = {'open': '浮动', 'pending_delivery': '待行权结算', 'expired': '到期归零', 'exercised': '被行权(权利金锁定)', 'closed': '已平仓(锁定)'}[pos['status']]
-        opt_items.append({'desc': desc, 'pnl': pnl, 'state': st})
+        opt_items.append({'desc': desc, 'pnl': pnl, 'state': st,
+                          'settled': pos['status'] in ('closed', 'expired', 'exercised')})
     # ② 接货
     dlv_items = []
     dlv_total = 0.0
@@ -729,9 +742,26 @@ def build_portfolio_summary_html(summary):
     def sign(v):
         return f"{'+' if v >= 0 else ''}¥{v:,.0f}"
     opt_rows = ""
+    settled_opt_rows = ""
     for it in summary['option_items']:
-        opt_rows += f"""
+        row = f"""
                 <tr><td>{it['desc']}</td><td>{it['state']}</td><td class="{cls(it['pnl'])}">{sign(it['pnl'])}</td></tr>"""
+        if it.get('settled'):
+            settled_opt_rows += row
+        else:
+            opt_rows += row
+    n_settled = sum(1 for it in summary['option_items'] if it.get('settled'))
+    settled_opt_html = ""
+    if n_settled:
+        settled_opt_html = f"""
+            <details class="settled-block" style="margin:8px 0">
+                <summary>已了结组合明细 {n_settled} 笔 — 点击展开</summary>
+                <table class="delivery-table">
+                    <thead><tr><th>组合</th><th>状态</th><th>盈亏</th></tr></thead>
+                    <tbody>{settled_opt_rows}
+                    </tbody>
+                </table>
+            </details>"""
     dlv_rows = ""
     for it in summary['delivery_items']:
         pnl_str = sign(it['pnl']) if it['pnl'] is not None else '—'
@@ -762,6 +792,7 @@ def build_portfolio_summary_html(summary):
                 <tbody>{opt_rows}
                 </tbody>
             </table>
+            {settled_opt_html}
             <h3 style="font-size:13px;color:#aaa;margin:14px 0 6px">② 接货明细（行权接货成本=行权价，权利金已在口径①计入不重复）</h3>
             <table class="delivery-table">
                 <thead><tr><th>持仓</th><th>股数</th><th>接货价</th><th>净成本(扣权利金)</th><th>现价</th><th>状态</th><th>盈亏</th></tr></thead>
@@ -1079,6 +1110,31 @@ def generate_html_report(positions_data):
             font-size: 12px;
         }}
 
+        .settled-block {{
+            margin: 24px 0 8px;
+            border: 1px dashed rgba(255,255,255,0.18);
+            border-radius: 12px;
+            background: rgba(255,255,255,0.02);
+        }}
+        .settled-block > summary {{
+            cursor: pointer;
+            padding: 14px 18px;
+            font-size: 14px;
+            color: #9ca3af;
+            font-weight: 600;
+            list-style: none;
+            user-select: none;
+        }}
+        .settled-block > summary::-webkit-details-marker {{ display: none; }}
+        .settled-block > summary::before {{
+            content: '▶ ';
+            color: #fbbf24;
+            font-size: 11px;
+        }}
+        .settled-block[open] > summary::before {{ content: '▼ '; }}
+        .settled-block > summary:hover {{ color: #e0e0e0; }}
+        .settled-block .position-card {{ opacity: 0.82; }}
+
         .delivery-section {{
             background: rgba(255,255,255,0.05);
             border: 1px solid rgba(255,255,255,0.1);
@@ -1160,7 +1216,19 @@ def generate_html_report(positions_data):
     
     # 正股批次持股数(除息调整合约交割缺口检查, 2026-12-03)
     stock_held_map = {h['id']: h['shares'] for h in positions_data.get('stock_holdings', [])}
-    for a in analyses:
+    # 卡片分组(2026-12-03用户要求): 活跃(open/pending_delivery)正常展示,
+    # 已了结(closed/expired/exercised)收进折叠块, 防报告随时间无限变长
+    SETTLED_STATUS = ('closed', 'expired', 'exercised')
+    active_list = [a for a in analyses if a['position']['status'] not in SETTLED_STATUS]
+    settled_list = [a for a in analyses if a['position']['status'] in SETTLED_STATUS]
+    ordered_analyses = active_list + settled_list
+    for _card_idx, a in enumerate(ordered_analyses):
+        if _card_idx == len(active_list) and settled_list:
+            settled_pnl_sum = sum(x['pnl'] for x in settled_list)
+            html += f"""
+        <details class="settled-block">
+            <summary>📦 已了结持仓 {len(settled_list)} 个（已平仓/到期归零/已行权，合计{'+' if settled_pnl_sum >= 0 else ''}¥{settled_pnl_sum:,.0f}）— 点击展开复盘</summary>
+"""
         pos = a['position']
         pnl_class = 'profit' if a['pnl'] >= 0 else 'loss'
         
@@ -1433,6 +1501,9 @@ def generate_html_report(positions_data):
 """
         html += """            </div>
         </div>
+"""
+    if settled_list:
+        html += """        </details>
 """
     
     html += f"""
