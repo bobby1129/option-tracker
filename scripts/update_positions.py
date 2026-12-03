@@ -30,6 +30,19 @@ def mid_price(quote):
     return quote.get('last', 0)
 
 
+def find_quote_by_symbol(chain, contract_symbol):
+    """按合约代码(CON_OP_xxx)在整条链中直查报价。
+    用于除息调整后的合约(2026-12-03新增, 50ETF除息实操):
+    调整后合约行权价变了(2.9→2.849A), 按strike匹配会张冠李戴到新挂的标准2.9合约,
+    带 contract_symbol 字段的持仓必须走本函数直查。"""
+    for node in chain['contracts'].values():
+        for side in ('calls', 'puts'):
+            for quote in node.get(side, {}).values():
+                if quote.get('symbol') == contract_symbol:
+                    return quote
+    return None
+
+
 def main():
     with open(POSITIONS_FILE) as f:
         positions_data = json.load(f)
@@ -63,7 +76,18 @@ def main():
         calls = node.get('calls', {})
         puts = node.get('puts', {})
 
-        if pos['type'] == 'bull_call_spread':
+        # 除息调整合约: 带 contract_symbol 的持仓按合约代码直查
+        # (行权价已变, 按strike匹配会张冠李戴到新挂的标准合约, 2026-12-03实操)
+        csym = pos.get('contract_symbol')
+        if csym:
+            q = find_quote_by_symbol(chain, csym)
+            if q:
+                p = mid_price(q)
+                pos['legs']['short']['current_price'] = round(p, 4)
+                print(f"  组合#{pos['id']} {csym} 按合约代码直查(除息调整合约): {p:.4f}")
+            else:
+                print(f"  ⚠️ 组合#{pos['id']}: {csym} 不在链中, 腿价未刷新")
+        elif pos['type'] == 'bull_call_spread':
             long_strike = str(pos['long_strike'])
             short_strike = str(pos['short_strike'])
             if long_strike in calls:

@@ -122,6 +122,12 @@ def fetch_chain(etf_code, etf_symbol, verify=False):
                 "prev_close": float(f[8]), "volume_oi": int(f[5]),
                 "symbol": sym, "quote_time": f[32],
             }
+            # 除息调整合约标识 (2026-12-03新增, 50ETF除息实操):
+            # f[37]=合约名(调整后带A后缀, 如"50ETF购12月2849A"), f[43]=标志位(A=调整后合约, M=标准合约)
+            # 调整后合约流动性差, scanner 排除; 持仓跟踪用 contract_symbol 直查不受strike变化影响
+            if len(f) > 43:
+                node[side][strike]["name"] = f[37]
+                node[side][strike]["adjusted"] = (f[43] == 'A')
         contracts[expiry] = node
         if verify:
             print(f"  {expiry}: {len(node['calls'])}个call, {len(node['puts'])}个put")

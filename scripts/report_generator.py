@@ -25,6 +25,8 @@ def calculate_pnl(position):
     long_leg = legs['long']
     short_leg = legs['short']
     short_closed = short_leg.get('status') == 'closed'
+    long_closed = long_leg.get('status') == 'closed'
+    both_closed = short_closed and long_closed
     
     # 开仓成本
     open_debit = long_leg['open_price'] - short_leg['open_price']
@@ -92,7 +94,9 @@ def calculate_pnl(position):
             profit_milestones.append(f"✅ 已达最大盈利的33%以上（{profit_ratio*100:.0f}%）")
     
     # 状态判断
-    if short_closed:
+    if both_closed:
+        status = "💰 两腿均已平仓(已了结)"
+    elif short_closed:
         if etf_price > breakeven:
             status = f"🟢 单腿买Call持有中(卖出腿已平), ETF高于盈亏平衡{breakeven:.4f}"
         else:
@@ -215,12 +219,15 @@ def calculate_covered_call_pnl(position):
     strike = short_leg['strike']
     lots = position['lots']
     multiplier = position['contract_multiplier']
+    # 除息调整合约(2026-12-03, 50ETF实操): 开仓时权利金按原乘数10000收, 调整后合约单位变大(10179),
+    # 平仓成本/资金占用/交割股数须按现行乘数算 — open_multiplier 缺省=contract_multiplier
+    open_mult = position.get('open_multiplier', multiplier)
     open_price = short_leg['open_price']
     current_price = short_leg['current_price']
     etf_price = position['current_prices']['underlying']
 
-    open_value = open_price * lots * multiplier          # 已收权利金
-    current_value = current_price * lots * multiplier    # 当前平仓需付
+    open_value = open_price * lots * open_mult           # 已收权利金(按开仓时乘数, 现金流不变)
+    current_value = current_price * lots * multiplier    # 当前平仓需付(按现行乘数)
     pnl = open_value - current_value                     # call跌 → 赚
     capital = etf_price * multiplier * lots              # 正股全额市值(与scanner一致)
     pnl_pct = (pnl / capital) * 100 if capital > 0 else 0
@@ -282,6 +289,12 @@ def calculate_covered_call_pnl(position):
 
 def generate_suggestion(analysis, position):
     """生成操作建议"""
+    # 已了结组合(全部腿平仓/到期结算): 不再给操作建议
+    if position.get('status') == 'closed' and all(
+            leg.get('status') == 'closed' or 'settlement_price' in leg
+            for leg in position['legs'].values()):
+        note = position.get('close_note', '')
+        return [f"💰 已了结。{note}" if note else "💰 已了结。"]
     days = analysis['days_to_expiry']
     pnl_pct = analysis['pnl_pct']
     safety_margin = analysis['safety_margin']
@@ -614,18 +627,21 @@ def calc_position_option_pnl(pos):
     """
     lots = pos['lots']
     mult = pos['contract_multiplier']
+    open_mult = pos.get('open_multiplier', mult)  # 除息调整合约: 开仓权利金按原乘数(2026-12-03)
     settled = pos['status'] in ('expired', 'pending_delivery', 'exercised')
     if pos['type'] in ('short_put', 'covered_call'):
         leg = pos['legs']['short']
         if pos['status'] == 'closed':
             # 已平仓: 按平仓价锁定, 扣平仓手续费(7元/手)
-            return (leg['open_price'] - leg['close_price']) * lots * mult - 7.0 * lots
+            return (leg['open_price'] * open_mult - leg['close_price'] * mult) * lots - 7.0 * lots
         eff_price = leg.get('settlement_price', 0.0) if settled else leg['current_price']
-        return (leg['open_price'] - eff_price) * lots * mult
+        return (leg['open_price'] * open_mult - eff_price * mult) * lots
     long_leg = pos['legs']['long']
     short_leg = pos['legs']['short']
     long_eff = long_leg.get('settlement_price', 0.0) if settled else long_leg['current_price']
     pnl = (long_eff - long_leg['open_price']) * lots * mult
+    if long_leg.get('status') == 'closed':
+        pnl -= 7.0 * lots
     if short_leg.get('status') == 'closed':
         pnl += (short_leg['open_price'] - short_leg['close_price']) * lots * mult
         pnl -= 7.0 * lots
@@ -1142,12 +1158,23 @@ def generate_html_report(positions_data):
         </div>
 {history_section}"""
     
+    # 正股批次持股数(除息调整合约交割缺口检查, 2026-12-03)
+    stock_held_map = {h['id']: h['shares'] for h in positions_data.get('stock_holdings', [])}
     for a in analyses:
         pos = a['position']
         pnl_class = 'profit' if a['pnl'] >= 0 else 'loss'
         
         # 生成建议
         suggestions = generate_suggestion(a, pos)
+        # 除息调整合约: 置顶提示合约变化+交割缺口 (2026-12-03, 50ETF实操)
+        if pos.get('adjustment'):
+            adj = pos['adjustment']
+            need = pos['lots'] * pos['contract_multiplier']
+            held_sh = stock_held_map.get(pos.get('covered_holding'), 0)
+            gap_txt = ''
+            if pos['type'] == 'covered_call' and held_sh and need > held_sh:
+                gap_txt = f" 被行权需交付{need:,}股 > 持有{held_sh:,}股, 缺{need-held_sh:,}股, 到期前须补买或部分平仓!"
+            suggestions.insert(0, f"⚠️除息调整合约: 原{adj['original_strike']}×{adj['original_multiplier']}份 → {adj['new_strike']}A×{adj['new_multiplier']}份({adj.get('new_name','')})。{gap_txt}")
         held_badge = f"<span class=\"badge\">已持{a['held_days']}天</span>" if a.get('held_days') is not None else ""
         
         if pos['type'] in ('short_put', 'covered_call'):
@@ -1160,6 +1187,11 @@ def generate_html_report(positions_data):
             uname = pos.get('underlying_name', pos['underlying'])
             status_badge = f"<span class=\"badge\">{a.get('status_badge')}</span>" if a.get('status_badge') else ""
             roll_badge = a.get('roll_badge', '')
+            adj_badge = ''
+            if pos.get('adjustment'):
+                adj = pos['adjustment']
+                adj_badge = (f"<span class=\"badge\" style=\"background:#8b5a00\">⚠️除息调整 {adj['original_strike']}→{adj['new_strike']}A "
+                             f"单位{adj['new_multiplier']}</span>")
             strategy_label = f"备兑卖Call {pos['strike']}" if is_cc else f"卖出Put {pos['strike']}"
             leg_label = "卖出Call" if is_cc else "卖出Put"
             cost_label = "出货价(行权)" if is_cc else "接货成本"
@@ -1176,6 +1208,7 @@ def generate_html_report(positions_data):
                 <span class="badge">{pos['lots']}手</span>
                 {held_badge}
                 {status_badge}
+                {adj_badge}
                 {roll_badge}
             </h2>
             
@@ -1251,9 +1284,12 @@ def generate_html_report(positions_data):
             long_leg = pos['legs']['long']
             short_leg = pos['legs']['short']
             short_closed = short_leg.get('status') == 'closed'
+            long_closed = long_leg.get('status') == 'closed'
             long_change = ((long_leg['current_price'] - long_leg['open_price']) / long_leg['open_price']) * 100
             short_change = ((short_leg.get('close_price', short_leg['current_price']) - short_leg['open_price']) / short_leg['open_price']) * 100
-            strategy_badge = f"单腿买Call {pos['long_strike']} (价差卖出腿已平)" if short_closed else f"牛市价差 {pos['long_strike']}/{pos['short_strike']}"
+            strategy_badge = ("已了结(两腿均平)" if (short_closed and long_closed) else
+                              f"单腿买Call {pos['long_strike']} (价差卖出腿已平)" if short_closed else
+                              f"牛市价差 {pos['long_strike']}/{pos['short_strike']}")
             status_badge2 = f"<span class=\"badge\">{a.get('status_badge')}</span>" if a.get('status_badge') else ""
             roll_badge2 = a.get('roll_badge', '')
             
@@ -1321,10 +1357,10 @@ def generate_html_report(positions_data):
                     </thead>
                     <tbody>
                         <tr>
-                            <td class="direction-buy">买入</td>
+                            <td class="direction-buy">{'买入(已平)' if long_closed else '买入'}</td>
                             <td>{long_leg['strike']:.2f}</td>
                             <td>{long_leg['open_price']:.4f}</td>
-                            <td>{long_leg['current_price']:.4f}</td>
+                            <td>{'平@%.4f' % long_leg['close_price'] if long_closed else '%.4f' % long_leg['current_price']}</td>
                             <td>
                                 <span class="price-change {'price-up' if long_change >= 0 else 'price-down'}">
                                     {'+' if long_change >= 0 else ''}{long_change:.1f}%
@@ -1415,7 +1451,30 @@ def run_analysis():
     data_dir = Path(__file__).parent.parent / 'data'
     with open(data_dir / 'positions.json', 'r') as f:
         positions_data = json.load(f)
-    
+
+    # 价格新鲜度防御: positions.json 的价格时间戳必须来自当天最新链文件
+    # (2026-12-03 教训: 日报cron漏跑update_positions.py, 报告用了30小时前的旧价)
+    stale_warning = None
+    latest_chain_ts = {}
+    for pos in positions_data['positions']:
+        cp = pos.get('current_prices')
+        if cp:
+            k = pos['underlying']
+            if k not in latest_chain_ts or cp['update_time'] > latest_chain_ts[k]:
+                latest_chain_ts[k] = cp['update_time']
+    for u, ts in latest_chain_ts.items():
+        chain_file = data_dir / ('option_chain_latest.json' if u == '588000' else f'option_chain_{u}_latest.json')
+        if chain_file.exists():
+            with open(chain_file) as f:
+                chain_ts = json.load(f).get('timestamp', '')
+            if ts < chain_ts:
+                stale_warning = stale_warning or []
+                stale_warning.append(f"{u}: positions.json={ts} 落后于链文件={chain_ts}")
+    if stale_warning:
+        print("⚠️ WARNING: 价格数据过期 — 请先运行 scripts/update_positions.py 再出报告！")
+        for w in stale_warning:
+            print(f"   {w}")
+
     # 生成HTML报告
     html = generate_html_report(positions_data)
     
@@ -1445,6 +1504,8 @@ def run_analysis():
     ACTIVE_STATUS = ('open', 'pending_delivery', 'expired', 'exercised', 'closed')
     STATUS_MARK = {'pending_delivery': ' [⏳待行权交割]', 'expired': ' [🔚到期归零]', 'exercised': ' [✅已行权交割]', 'closed': ' [💰已平仓]'}
     roll_info = build_roll_chain_info(positions_data)
+    # 正股批次持股数 {批次id: shares}, 用于除息调整合约交割缺口检查(2026-12-03)
+    _stock_held = {h['id']: h['shares'] for h in positions_data.get('stock_holdings', [])}
     for pos in positions_data['positions']:
         if pos['status'] in ACTIVE_STATUS:
             raw_pos = pos
@@ -1467,6 +1528,14 @@ def run_analysis():
             elif pos['type'] == 'covered_call':
                 print(f"组合#{pos['id']} ({pos.get('underlying_name','')} 备兑卖Call {pos['strike']} {pos['expiry']}, {pos['lots']}手, 剩{analysis['days_to_expiry']}天{held}){mark}:")
                 print(f"  权利金收入: ¥{analysis['open_value']:,.0f}, 当前平仓成本: ¥{analysis['current_value']:,.0f}, 被行权出货价: {pos['strike']}")
+                if pos.get('adjustment'):
+                    adj = pos['adjustment']
+                    print(f"  ⚠️除息调整合约: {adj['original_strike']}→{adj['new_strike']}A, 合约单位{adj['original_multiplier']}→{adj['new_multiplier']}, {adj.get('new_name','')}")
+                    # 交割缺口: 调整后合约单位变大, 被行权需交付股数可能超过正股持有
+                    held_shares = _stock_held.get(pos.get('covered_holding'), 0)
+                    need = pos['lots'] * pos['contract_multiplier']
+                    if held_shares and need > held_shares:
+                        print(f"  🚨交割缺口: 被行权需交付{need:,}股, {pos.get('covered_holding')}仅持有{held_shares:,}股, 缺{need-held_shares:,}股 — 到期前须补买或部分平仓")
             else:
                 print(f"组合#{pos['id']} ({pos.get('underlying_name','')} {pos['long_strike']}/{pos['short_strike']}, 剩{analysis['days_to_expiry']}天{held}){mark}:")
                 print(f"  开仓: ¥{analysis['open_value']:,.0f}, 当前: ¥{analysis['current_value']:,.0f}")
@@ -1541,6 +1610,18 @@ def run_analysis():
             print(f"  {t['date']} {t.get('underlying_name','')} {t['strike']}{t.get('option_type','')[:1].upper()} {t['open_price']:.4f}→{t['close_price']:.4f} ×{t['lots']}: {'+' if t['pnl_net'] >= 0 else ''}¥{t['pnl_net']:,.0f}")
             shown += 1
     
+    # 到期未平仓统计 (机器计算, 供日报LLM直接引用, 严禁自己数 — 2026-12-03教训)
+    open_by_expiry = {}
+    for pos in positions_data['positions']:
+        if pos['status'] in ('open', 'pending_delivery'):
+            open_by_expiry.setdefault(pos['expiry'], []).append(pos['id'])
+    if open_by_expiry:
+        print()
+        for expiry in sorted(open_by_expiry):
+            ids = open_by_expiry[expiry]
+            days_left = (datetime.strptime(expiry, '%Y-%m-%d') - datetime.now()).days
+            print(f"⏰ {expiry} 到期未平仓 {len(ids)} 个: " + ', '.join(f"#{i}" for i in ids) + f" (剩{days_left}天)")
+
     # 接货额度提示 (按到期日)
     delivery_by_expiry = {}
     for pos in positions_data['positions']:

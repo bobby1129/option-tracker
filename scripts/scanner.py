@@ -35,12 +35,14 @@ def scan_bull_call_spreads(chain, target_cost, min_annual, max_time_value=0.01, 
             continue
         
         calls = contract['calls']
-        strikes = sorted([float(s) for s in calls.keys()])
+        # 除息调整合约(名带A后缀)流动性差/单位非标准, 排除出价差腿网格 (2026-12-03新增)
+        std_calls = {s: q for s, q in calls.items() if not q.get('adjusted')}
+        strikes = sorted([float(s) for s in std_calls.keys()])
         
         for i, long_s in enumerate(strikes):
             for short_s in strikes[i+1:]:
-                long_data = calls[str(long_s)]
-                short_data = calls[str(short_s)]
+                long_data = std_calls[str(long_s)]
+                short_data = std_calls[str(short_s)]
                 # 盘口价：买腿用ask、卖腿用bid（真实成交方向），无盘口退回last
                 long_price = long_data.get('ask') or long_data.get('last')
                 short_price = short_data.get('bid') or short_data.get('last')
@@ -119,7 +121,11 @@ def scan_sell_puts(chain, target_cost, min_annual, min_days=10):
         for strike_str, put_data in puts.items():
             strike = float(strike_str)
             put_price = put_data['last']
-            
+
+            # 除息调整合约(名带A后缀)流动性差/单位非标准, 不作为新开仓机会 (2026-12-03新增)
+            if put_data.get('adjusted'):
+                continue
+
             if put_price is None or put_price <= 0:
                 continue
             
@@ -183,6 +189,10 @@ def scan_covered_calls(chain, min_annual, holding, min_days=10):
             strike = float(strike_str)
             # 卖出腿用bid(真实成交方向), 无bid退回last
             call_price = call_data.get('bid') or call_data.get('last')
+
+            # 除息调整合约(名带A后缀)流动性差/单位非标准, 不作为新开仓机会 (2026-12-03新增)
+            if call_data.get('adjusted'):
+                continue
 
             if call_price is None or call_price <= 0:
                 continue
