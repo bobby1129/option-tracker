@@ -617,18 +617,51 @@ def build_history_section(stats):
 
 
 def build_roll_chain_info(positions_data):
-    """展期链角标信息 {pos_id: {ids, idx(1-based期数), rolls, total(链合计=已实现+浮动), settled}}。
+    """展期链角标信息 {pos_id: {ids, idx(1-based期数), rolls, total(链合计=已实现+浮动), settled,
+    prior_realized(链尾之前各期已实现合计), tail_id}}。
     链合计用 calc_position_option_pnl 逐期求和（closed期按平仓价锁定扣费, 与trades.json口径一致;
-    open期含浮动）。"""
+    open期含浮动）。prior_realized 供链口径盈亏平衡计算（2026-12-08）。"""
     chains, _ = build_roll_chains(positions_data)
     info = {}
     for head, ch in chains.items():
         total = sum(calc_position_option_pnl(pos) for pos in ch['positions'])
         settled = ch['tail']['status'] != 'open'
+        prior_realized = sum(calc_position_option_pnl(pos) for pos in ch['positions'][:-1])
         for idx, pid in enumerate(ch['ids'], 1):
             info[pid] = {'ids': ch['ids'], 'idx': idx, 'rolls': len(ch['ids']) - 1,
-                         'total': total, 'settled': settled}
+                         'total': total, 'settled': settled,
+                         'prior_realized': prior_realized, 'tail_id': ch['tail']['id']}
     return info
+
+
+def apply_chain_breakeven(analysis, pos, roll_info):
+    """链尾持仓的盈亏平衡改用整链口径（2026-12-08用户要求：roll几次后单期口径会误判整链盈亏）。
+    卖Put链尾: 链盈亏平衡 = 行权价 − 本期权利金 − 链上此前各期已实现盈亏/每股
+    （此前亏损为负 → 平衡点上移；此前盈利 → 下移）。
+    只对 short_put 链尾生效（当前唯一链型）；同时刷新 delivery_cost/safety_margin/status。"""
+    r = roll_info.get(pos['id'])
+    if not r or pos['id'] != r['tail_id'] or pos['type'] != 'short_put':
+        return analysis
+    if pos['status'] not in ('open', 'pending_delivery'):
+        return analysis
+    units = pos['lots'] * pos['contract_multiplier']
+    per_unit_prior = r['prior_realized'] / units
+    chain_be = pos['strike'] - pos['legs']['short']['open_price'] - per_unit_prior
+    analysis['breakeven_single'] = analysis['breakeven']
+    analysis['breakeven'] = chain_be
+    analysis['delivery_cost'] = chain_be
+    analysis['chain_applied'] = True
+    analysis['chain_prior_realized'] = r['prior_realized']
+    etf_price = pos['current_prices']['underlying']
+    analysis['safety_margin'] = (etf_price - chain_be) / etf_price * 100
+    strike = pos['strike']
+    if etf_price >= strike:
+        analysis['status'] = f"✅ 虚值安全区(ETF≥{strike}) [链口径平衡{chain_be:.4f}]"
+    elif etf_price >= chain_be:
+        analysis['status'] = f"⚠️ 进入实值但未破链口径盈亏平衡({chain_be:.4f}≤ETF<{strike})"
+    else:
+        analysis['status'] = f"❌ 已跌破链口径盈亏平衡(ETF<{chain_be:.4f}, 单期口径{analysis['breakeven_single']:.4f})"
+    return analysis
 
 
 def calc_position_option_pnl(pos):
@@ -858,6 +891,7 @@ def generate_html_report(positions_data):
                     if leg.get('status') == 'closed':
                         leg['current_price'] = leg['close_price']
             analysis = calculate_pnl(pos)
+            apply_chain_breakeven(analysis, pos, roll_info)
             analysis['position'] = pos
             analysis['status_badge'] = STATUS_BADGE.get(pos['status'], '')
             analysis['roll_badge'] = _roll_badge(pos['id'])
@@ -1263,6 +1297,8 @@ def generate_html_report(positions_data):
             strategy_label = f"备兑卖Call {pos['strike']}" if is_cc else f"卖出Put {pos['strike']}"
             leg_label = "卖出Call" if is_cc else "卖出Put"
             cost_label = "出货价(行权)" if is_cc else "接货成本"
+            if a.get('chain_applied'):
+                cost_label = "接货成本(整链口径)"
             capital_label = "正股市值占用" if is_cc else "保证金占用"
             safety_label = "距被行权空间" if is_cc else "安全距离"
             html += f"""
@@ -1346,6 +1382,7 @@ def generate_html_report(positions_data):
                     <div class="value" style="font-size:13px">{a['status']}</div>
                 </div>
             </div>
+{f'''            <div class="delivery-note">🔗 盈亏平衡按整链口径: 行权价 − 本期权利金 − 链上此前已实现盈亏摊薄({a['chain_prior_realized']:+,.0f}元 ÷ {pos['lots']*pos['contract_multiplier']:,}份 = {a['chain_prior_realized']/(pos['lots']*pos['contract_multiplier']):+.4f}/份); 单期口径为 {a['breakeven_single']:.4f}</div>''' if a.get('chain_applied') else ''}
 """
         else:
             # 牛市价差双腿卡片（卖出腿可能已平 → 单腿买Call）
@@ -1591,6 +1628,7 @@ def run_analysis():
                     if leg.get('status') == 'closed':
                         leg['current_price'] = leg['close_price']
             analysis = calculate_pnl(pos)
+            apply_chain_breakeven(analysis, pos, roll_info)
             held = f", 已持{analysis['held_days']}天" if analysis.get('held_days') is not None else ""
             mark = STATUS_MARK.get(raw_pos['status'], '')
             if pos['type'] == 'short_put':
@@ -1612,6 +1650,9 @@ def run_analysis():
                 print(f"  开仓: ¥{analysis['open_value']:,.0f}, 当前: ¥{analysis['current_value']:,.0f}")
             print(f"  浮盈: {'+' if analysis['pnl'] >= 0 else ''}¥{analysis['pnl']:,.0f} ({analysis['pnl_pct']:+.1f}%)")
             print(f"  接货成本: {analysis['delivery_cost']:.4f}, 盈亏平衡: {analysis['breakeven']:.4f}")
+            if analysis.get('chain_applied'):
+                units = pos['lots'] * pos['contract_multiplier']
+                print(f"  🔗 整链口径: 含此前已实现{'+' if analysis['chain_prior_realized'] >= 0 else ''}¥{analysis['chain_prior_realized']:,.0f}(摊薄{analysis['chain_prior_realized']/units:+.4f}/份), 单期口径盈亏平衡为{analysis['breakeven_single']:.4f}")
             if analysis['max_return_pct'] is not None:
                 max_annual_str = f", 年化{analysis['max_annual_return']:.0f}%" if analysis.get('max_annual_return') else ""
                 print(f"  理论最大收租: {analysis['max_return_pct']:.1f}%{max_annual_str} (¥{analysis['max_profit']:,.0f})")
