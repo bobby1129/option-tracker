@@ -1240,7 +1240,7 @@ def generate_html_report(positions_data):
             need = pos['lots'] * pos['contract_multiplier']
             held_sh = stock_held_map.get(pos.get('covered_holding'), 0)
             gap_txt = ''
-            if pos['type'] == 'covered_call' and held_sh and need > held_sh:
+            if pos['type'] == 'covered_call' and held_sh and need > held_sh and pos['status'] in ('open', 'pending_delivery'):
                 gap_txt = f" 被行权需交付{need:,}股 > 持有{held_sh:,}股, 缺{need-held_sh:,}股, 到期前须补买或部分平仓!"
             suggestions.insert(0, f"⚠️除息调整合约: 原{adj['original_strike']}×{adj['original_multiplier']}份 → {adj['new_strike']}A×{adj['new_multiplier']}份({adj.get('new_name','')})。{gap_txt}")
         held_badge = f"<span class=\"badge\">已持{a['held_days']}天</span>" if a.get('held_days') is not None else ""
@@ -1605,7 +1605,7 @@ def run_analysis():
                     # 交割缺口: 调整后合约单位变大, 被行权需交付股数可能超过正股持有
                     held_shares = _stock_held.get(pos.get('covered_holding'), 0)
                     need = pos['lots'] * pos['contract_multiplier']
-                    if held_shares and need > held_shares:
+                    if held_shares and need > held_shares and pos['status'] in ('open', 'pending_delivery'):
                         print(f"  🚨交割缺口: 被行权需交付{need:,}股, {pos.get('covered_holding')}仅持有{held_shares:,}股, 缺{need-held_shares:,}股 — 到期前须补买或部分平仓")
             else:
                 print(f"组合#{pos['id']} ({pos.get('underlying_name','')} {pos['long_strike']}/{pos['short_strike']}, 剩{analysis['days_to_expiry']}天{held}){mark}:")
